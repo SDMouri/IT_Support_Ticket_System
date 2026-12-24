@@ -1,0 +1,1 @@
+"""Repository package for parameterized SQLite data access."""

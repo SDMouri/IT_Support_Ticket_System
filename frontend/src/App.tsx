@@ -48,6 +48,40 @@ type TicketDTO = {
   updated_at: string
 }
 
+type CategoryDTO = {
+  id: number
+  name: string
+  is_active: boolean
+}
+
+type TicketDetailDTO = {
+  ticket: TicketDTO & {
+    category_id: number
+    resolution_note: string | null
+    created_at: string
+    closed_at: string | null
+  }
+  comments: Array<{
+    id: number
+    author_username: string
+    body: string
+    is_internal: boolean
+    created_at: string
+  }>
+  history: Array<{
+    id: number
+    changed_by_username: string
+    field_name: string
+    old_value: string | null
+    new_value: string | null
+    changed_at: string
+  }>
+}
+
+type ClassificationSuggestion = { category: string; rationale: string }
+type PrioritySuggestion = { priority: TicketDTO['priority']; rationale: string }
+type TicketPage = 'dashboard' | 'tickets' | 'users' | 'categories'
+
 type DashboardDTO = {
   total: number
   by_status: Record<string, number>
@@ -138,21 +172,37 @@ function PriorityBadge({ priority }: { priority: string }) {
 }
 
 function AppShell({ actor, onLogout }: { actor: Actor; onLogout: () => void }) {
-  const [page, setPage] = useState<'dashboard' | 'tickets' | 'users' | 'categories'>('dashboard')
+  const [page, setPage] = useState<TicketPage>('dashboard')
   const [dashboard, setDashboard] = useState<DashboardDTO | null>(null)
   const [tickets, setTickets] = useState<TicketDTO[]>([])
   const [search, setSearch] = useState('')
   const [error, setError] = useState('')
+  const [showTicketForm, setShowTicketForm] = useState(false)
+  const [selectedTicketId, setSelectedTicketId] = useState<number | null>(null)
+  const [refreshKey, setRefreshKey] = useState(0)
 
   useEffect(() => {
-    Promise.all([
-      api<DashboardDTO>('/api/dashboard'),
-      api<{ items: TicketDTO[]; total: number }>('/api/tickets'),
-    ]).then(([summary, ticketData]) => {
-      setDashboard(summary)
-      setTickets(ticketData.items)
-    }).catch((err) => setError(err instanceof Error ? err.message : 'Failed to load data'))
-  }, [])
+    const controller = new AbortController()
+
+    async function loadDashboard() {
+      try {
+        const [summary, ticketData] = await Promise.all([
+          api<DashboardDTO>('/api/dashboard', { signal: controller.signal }),
+          api<{ items: TicketDTO[]; total: number }>('/api/tickets', { signal: controller.signal }),
+        ])
+        setDashboard(summary)
+        setTickets(ticketData.items)
+        setError('')
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : 'Failed to load data')
+        }
+      }
+    }
+
+    void loadDashboard()
+    return () => controller.abort()
+  }, [refreshKey])
 
   const filteredTickets = useMemo(() => {
     const needle = search.trim().toLowerCase()
@@ -227,29 +277,59 @@ function AppShell({ actor, onLogout }: { actor: Actor; onLogout: () => void }) {
         )}
 
         {page === 'tickets' && (
-          <section className="content-card">
-            <div className="content-toolbar">
-              <div className="search-box"><Search size={17} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search tickets" /></div>
-              {actor.role !== 'IT Support Agent' && <button className="primary-button compact"><Plus size={16} /> New ticket</button>}
-            </div>
-            <div className="table-wrap">
-              <table>
-                <thead><tr><th>Ticket</th><th>Category</th><th>Priority</th><th>Status</th><th>Updated</th><th /></tr></thead>
-                <tbody>
-                  {filteredTickets.map((ticket) => (
-                    <tr key={ticket.id}>
-                      <td><strong>{ticket.ticket_key}</strong><span>{ticket.title}</span></td>
-                      <td>{ticket.category_name}</td>
-                      <td><PriorityBadge priority={ticket.priority} /></td>
-                      <td><StatusBadge status={ticket.status} /></td>
-                      <td>{new Date(ticket.updated_at).toLocaleDateString()}</td>
-                      <td><ChevronRight size={17} /></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
+          selectedTicketId !== null ? (
+            <TicketDetailView
+              ticketId={selectedTicketId}
+              actor={actor}
+              onBack={() => setSelectedTicketId(null)}
+              onUpdated={() => setRefreshKey((value) => value + 1)}
+            />
+          ) : (
+            <>
+              {showTicketForm && actor.role !== 'IT Support Agent' && (
+                <TicketCreateForm
+                  onCancel={() => setShowTicketForm(false)}
+                  onCreated={(created) => {
+                    setShowTicketForm(false)
+                    setSelectedTicketId(created.id)
+                    setRefreshKey((value) => value + 1)
+                  }}
+                />
+              )}
+              <section className="content-card">
+                <div className="content-toolbar">
+                  <div className="search-box"><Search size={17} /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search tickets" /></div>
+                  {actor.role !== 'IT Support Agent' && (
+                    <button className="primary-button compact" onClick={() => setShowTicketForm((open) => !open)}>
+                      <Plus size={16} /> {showTicketForm ? 'Close form' : 'New ticket'}
+                    </button>
+                  )}
+                </div>
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>Ticket</th><th>Category</th><th>Priority</th><th>Status</th><th>Updated</th><th /></tr></thead>
+                    <tbody>
+                      {filteredTickets.map((ticket) => (
+                        <tr key={ticket.id}>
+                          <td>
+                            <button className="ticket-open-button" onClick={() => setSelectedTicketId(ticket.id)}>
+                              <strong>{ticket.ticket_key}</strong><span>{ticket.title}</span>
+                            </button>
+                          </td>
+                          <td>{ticket.category_name}</td>
+                          <td><PriorityBadge priority={ticket.priority} /></td>
+                          <td><StatusBadge status={ticket.status} /></td>
+                          <td>{new Date(ticket.updated_at).toLocaleDateString()}</td>
+                          <td><button className="icon-button" aria-label={`Open ${ticket.ticket_key}`} onClick={() => setSelectedTicketId(ticket.id)}><ChevronRight size={17} /></button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {filteredTickets.length === 0 && <p className="empty-state">No matching tickets found.</p>}
+                </div>
+              </section>
+            </>
+          )
         )}
 
         {page === 'users' && <AdminPlaceholder title="User administration" actor={actor} endpoint="/api/users" />}
@@ -331,6 +411,386 @@ function DashboardView({
           </table>
         </div>
       </article>
+    </div>
+  )
+}
+
+function TicketCreateForm({
+  onCancel,
+  onCreated,
+}: {
+  onCancel: () => void
+  onCreated: (ticket: TicketDTO) => void
+}) {
+  const [categories, setCategories] = useState<CategoryDTO[]>([])
+  const [title, setTitle] = useState('')
+  const [description, setDescription] = useState('')
+  const [categoryId, setCategoryId] = useState<number | ''>('')
+  const [priority, setPriority] = useState<TicketDTO['priority']>('Medium')
+  const [categorySuggestion, setCategorySuggestion] = useState<ClassificationSuggestion | null>(null)
+  const [prioritySuggestion, setPrioritySuggestion] = useState<PrioritySuggestion | null>(null)
+  const [busy, setBusy] = useState<'category' | 'priority' | 'submit' | null>(null)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    const controller = new AbortController()
+    api<CategoryDTO[]>('/api/categories', { signal: controller.signal })
+      .then((items) => {
+        const active = items.filter((item) => item.is_active)
+        setCategories(active)
+        if (active.length > 0) setCategoryId(active[0].id)
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : 'Could not load ticket categories.')
+        }
+      })
+    return () => controller.abort()
+  }, [])
+
+  const draftReady = title.trim().length >= 5 && description.trim().length >= 10
+
+  async function getSuggestion(kind: 'category' | 'priority') {
+    if (!draftReady) {
+      setError('Enter a title of at least 5 characters and a description of at least 10 characters first.')
+      return
+    }
+    setBusy(kind)
+    setError('')
+    try {
+      const params = new URLSearchParams({ title: title.trim(), description: description.trim() })
+      if (kind === 'category') {
+        setCategorySuggestion(await api<ClassificationSuggestion>(`/api/ai/classify?${params}`, { method: 'POST' }))
+      } else {
+        setPrioritySuggestion(await api<PrioritySuggestion>(`/api/ai/priority?${params}`, { method: 'POST' }))
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI suggestion could not be generated.')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (categoryId === '') {
+      setError('Choose an active category before creating the ticket.')
+      return
+    }
+    setBusy('submit')
+    setError('')
+    try {
+      const ticket = await api<TicketDTO>('/api/tickets', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: title.trim(),
+          description: description.trim(),
+          category_id: categoryId,
+          priority,
+        }),
+      })
+      onCreated(ticket)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ticket could not be created.')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  return (
+    <section className="content-card ticket-form-card">
+      <div className="card-title"><div><span>Support request</span><h2>Create a ticket</h2></div></div>
+      <form className="ticket-form" onSubmit={submit}>
+        {error && <div className="error-banner">{error}</div>}
+        <label>Title
+          <input value={title} onChange={(event) => setTitle(event.target.value)} minLength={5} maxLength={150} required />
+        </label>
+        <label>Description
+          <textarea value={description} onChange={(event) => setDescription(event.target.value)} minLength={10} maxLength={5000} rows={5} required />
+        </label>
+        <div className="ticket-form-row">
+          <label>Category
+            <select value={categoryId} onChange={(event) => setCategoryId(Number(event.target.value))} required disabled={!categories.length}>
+              {categories.length === 0 && <option value="">Loading categories...</option>}
+              {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
+            </select>
+          </label>
+          <label>Priority
+            <select value={priority} onChange={(event) => setPriority(event.target.value as TicketDTO['priority'])}>
+              {(['Low', 'Medium', 'High', 'Critical'] as const).map((value) => <option key={value}>{value}</option>)}
+            </select>
+          </label>
+        </div>
+        <div className="ticket-ai-tools">
+          <button type="button" className="secondary-button" disabled={!draftReady || busy !== null} onClick={() => getSuggestion('category')}>
+            {busy === 'category' ? 'Analyzing category...' : 'AI suggest category'}
+          </button>
+          <button type="button" className="secondary-button" disabled={!draftReady || busy !== null} onClick={() => getSuggestion('priority')}>
+            {busy === 'priority' ? 'Analyzing priority...' : 'AI recommend priority'}
+          </button>
+        </div>
+        {categorySuggestion && (
+          <div className="suggestion-card">
+            <p><strong>AI category suggestion:</strong> {categorySuggestion.category}</p>
+            <p>{categorySuggestion.rationale}</p>
+            <button type="button" className="text-button" onClick={() => {
+              const match = categories.find((category) => category.name === categorySuggestion.category)
+              if (match) setCategoryId(match.id)
+            }}>Use category suggestion</button>
+          </div>
+        )}
+        {prioritySuggestion && (
+          <div className="suggestion-card">
+            <p><strong>AI priority suggestion:</strong> {prioritySuggestion.priority}</p>
+            <p>{prioritySuggestion.rationale}</p>
+            <button type="button" className="text-button" onClick={() => setPriority(prioritySuggestion.priority)}>Use priority suggestion</button>
+          </div>
+        )}
+        <p className="helper-text">AI suggestions are advisory. Review and choose whether to apply them.</p>
+        <div className="form-actions">
+          <button type="button" className="secondary-button" onClick={onCancel}>Cancel</button>
+          <button type="submit" className="primary-button" disabled={busy !== null || !categories.length}>
+            {busy === 'submit' ? 'Creating...' : 'Create ticket'}
+          </button>
+        </div>
+      </form>
+    </section>
+  )
+}
+
+function TicketDetailView({
+  ticketId,
+  actor,
+  onBack,
+  onUpdated,
+}: {
+  ticketId: number
+  actor: Actor
+  onBack: () => void
+  onUpdated: () => void
+}) {
+  const [detail, setDetail] = useState<TicketDetailDTO | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
+  const [aiBusy, setAiBusy] = useState<'summary' | 'triage' | 'reply' | null>(null)
+  const [summary, setSummary] = useState('')
+  const [classification, setClassification] = useState<ClassificationSuggestion | null>(null)
+  const [priority, setPriority] = useState<PrioritySuggestion | null>(null)
+  const [replyDraft, setReplyDraft] = useState('')
+  const [comment, setComment] = useState('')
+  const [isInternal, setIsInternal] = useState(false)
+  const [savingComment, setSavingComment] = useState(false)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    setLoading(true)
+    setError('')
+    api<TicketDetailDTO>(`/api/tickets/${ticketId}`, { signal: controller.signal })
+      .then(setDetail)
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : 'Could not load ticket details.')
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [ticketId, reloadKey])
+
+  async function analyze(action: 'summary' | 'triage' | 'reply') {
+    if (!detail) return
+    setAiBusy(action)
+    setError('')
+    try {
+      if (action === 'summary') {
+        const result = await api<{ summary: string }>(`/api/tickets/${ticketId}/ai/summarize`, { method: 'POST' })
+        setSummary(result.summary)
+      } else if (action === 'triage') {
+        const params = new URLSearchParams({
+          title: detail.ticket.title,
+          description: detail.ticket.description,
+          ticket_id: String(ticketId),
+        })
+        const [categoryResult, priorityResult] = await Promise.all([
+          api<ClassificationSuggestion>(`/api/ai/classify?${params}`, { method: 'POST' }),
+          api<PrioritySuggestion>(`/api/ai/priority?${params}`, { method: 'POST' }),
+        ])
+        setClassification(categoryResult)
+        setPriority(priorityResult)
+      } else {
+        const result = await api<{ suggested_reply: string }>(`/api/tickets/${ticketId}/ai/suggest-response`, { method: 'POST' })
+        setReplyDraft(result.suggested_reply)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'AI analysis could not be completed.')
+    } finally {
+      setAiBusy(null)
+    }
+  }
+
+  async function applyCategorySuggestion() {
+    if (!classification) return
+    setError('')
+    try {
+      const categories = await api<CategoryDTO[]>('/api/categories')
+      const category = categories.find((item) => item.is_active && item.name === classification.category)
+      if (!category) throw new Error('The suggested category is no longer active.')
+      await api(`/api/tickets/${ticketId}/category?category_id=${category.id}`, { method: 'PATCH' })
+      setReloadKey((value) => value + 1)
+      onUpdated()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not apply the category.')
+    }
+  }
+
+  async function applyPrioritySuggestion() {
+    if (!priority) return
+    setError('')
+    try {
+      const params = new URLSearchParams({ priority: priority.priority })
+      await api(`/api/tickets/${ticketId}/priority?${params}`, { method: 'PATCH' })
+      setReloadKey((value) => value + 1)
+      onUpdated()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not apply the priority.')
+    }
+  }
+
+  async function postComment(body: string, internal: boolean) {
+    if (!body.trim()) return
+    setSavingComment(true)
+    setError('')
+    try {
+      await api(`/api/tickets/${ticketId}/comments`, {
+        method: 'POST',
+        body: JSON.stringify({ body: body.trim(), is_internal: internal }),
+      })
+      setComment('')
+      setReplyDraft('')
+      setIsInternal(false)
+      setReloadKey((value) => value + 1)
+      onUpdated()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Comment could not be posted.')
+    } finally {
+      setSavingComment(false)
+    }
+  }
+
+  if (loading) return <section className="content-card"><p className="empty-state">Loading ticket...</p></section>
+  if (!detail) {
+    return (
+      <section className="content-card ticket-detail">
+        <button className="secondary-button" onClick={onBack}>Back to tickets</button>
+        {error && <div className="error-banner">{error}</div>}
+      </section>
+    )
+  }
+
+  const ticket = detail.ticket
+  const canManage = actor.role === 'Admin' || actor.role === 'IT Support Agent'
+
+  return (
+    <div className="ticket-detail-layout">
+      <section className="content-card ticket-detail">
+        <div className="content-toolbar detail-toolbar">
+          <button className="secondary-button" onClick={onBack}>Back to tickets</button>
+          <strong>{ticket.ticket_key}</strong>
+        </div>
+        {error && <div className="error-banner">{error}</div>}
+        <div className="ticket-detail-content">
+          <h2>{ticket.title}</h2>
+          <div className="ticket-detail-meta">
+            <span>Category: <strong>{ticket.category_name}</strong></span>
+            <span>Priority: <PriorityBadge priority={ticket.priority} /></span>
+            <span>Status: <StatusBadge status={ticket.status} /></span>
+            <span>Created by: <strong>{ticket.created_by_username}</strong></span>
+            <span>Assigned to: <strong>{ticket.assigned_to_username || 'Unassigned'}</strong></span>
+            <span>Updated: <strong>{new Date(ticket.updated_at).toLocaleString()}</strong></span>
+          </div>
+          <h3>Description</h3>
+          <p className="ticket-description">{ticket.description}</p>
+          {ticket.resolution_note && <><h3>Resolution note</h3><p className="ticket-description">{ticket.resolution_note}</p></>}
+
+          <section className="detail-section">
+            <h3>Local AI assistant</h3>
+            <p className="helper-text">Review AI suggestions before applying or posting them.</p>
+            <div className="ticket-ai-tools">
+              <button className="secondary-button" disabled={aiBusy !== null} onClick={() => analyze('summary')}>
+                {aiBusy === 'summary' ? 'Summarizing...' : 'AI summarize ticket'}
+              </button>
+              <button className="secondary-button" disabled={aiBusy !== null} onClick={() => analyze('triage')}>
+                {aiBusy === 'triage' ? 'Analyzing...' : 'AI analyze category & priority'}
+              </button>
+              {canManage && (
+                <button className="secondary-button" disabled={aiBusy !== null} onClick={() => analyze('reply')}>
+                  {aiBusy === 'reply' ? 'Drafting...' : 'AI draft reply'}
+                </button>
+              )}
+            </div>
+            {summary && <div className="suggestion-card"><strong>AI summary (review only)</strong><p>{summary}</p></div>}
+            {(classification || priority) && (
+              <div className="suggestion-card">
+                <strong>AI triage suggestions (not applied)</strong>
+                {classification && <p>Category: {classification.category} — {classification.rationale}</p>}
+                {priority && <p>Priority: {priority.priority} — {priority.rationale}</p>}
+                {canManage && (
+                  <div className="ticket-ai-tools">
+                    {classification && <button className="text-button" onClick={applyCategorySuggestion}>Apply category</button>}
+                    {priority && <button className="text-button" onClick={applyPrioritySuggestion}>Apply priority</button>}
+                  </div>
+                )}
+              </div>
+            )}
+            {replyDraft && (
+              <div className="suggestion-card">
+                <label>AI reply draft — review and edit before posting
+                  <textarea rows={4} maxLength={3000} value={replyDraft} onChange={(event) => setReplyDraft(event.target.value)} />
+                </label>
+                <button className="primary-button compact" disabled={savingComment || !replyDraft.trim()} onClick={() => postComment(replyDraft, false)}>
+                  Approve and post public reply
+                </button>
+              </div>
+            )}
+          </section>
+
+          <section className="detail-section">
+            <h3>Comments and notes</h3>
+            {detail.comments.length === 0 ? <p className="helper-text">No comments yet.</p> : detail.comments.map((item) => (
+              <article className="comment-card" key={item.id}>
+                <div><strong>{item.author_username}</strong><span>{item.is_internal ? 'Internal note' : 'Public comment'} · {new Date(item.created_at).toLocaleString()}</span></div>
+                <p>{item.body}</p>
+              </article>
+            ))}
+            <form className="comment-form" onSubmit={(event) => {
+              event.preventDefault()
+              void postComment(comment, canManage && isInternal)
+            }}>
+              <label>Add a comment
+                <textarea rows={3} maxLength={3000} value={comment} onChange={(event) => setComment(event.target.value)} required />
+              </label>
+              {canManage && <label className="checkbox-label"><input type="checkbox" checked={isInternal} onChange={(event) => setIsInternal(event.target.checked)} /> Internal IT note</label>}
+              <button className="primary-button compact" disabled={savingComment || !comment.trim()}>{savingComment ? 'Posting...' : 'Post comment'}</button>
+            </form>
+          </section>
+
+          <section className="detail-section">
+            <h3>Ticket history</h3>
+            {detail.history.length === 0 ? <p className="helper-text">No history recorded.</p> : (
+              <ul className="history-list">
+                {detail.history.map((item) => (
+                  <li key={item.id}>
+                    <strong>{item.field_name}</strong>: {item.old_value || '—'} → {item.new_value || '—'}
+                    <span>{item.changed_by_username} · {new Date(item.changed_at).toLocaleString()}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+      </section>
     </div>
   )
 }
